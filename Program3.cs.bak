@@ -1,0 +1,249 @@
+﻿using System;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Threading.Tasks;
+using Amazon;
+using Amazon.S3;
+using Amazon.S3.Model;
+using Amazon.Lambda;
+using Amazon.Lambda.Model;
+using Amazon.IdentityManagement;
+using Amazon.IdentityManagement.Model;
+
+/// <summary>
+/// Creates an S3 bucket and a Lambda function in the Paris region (eu-west-3).
+/// The Lambda is triggered by S3 object creation events and prints the file name + ARN.
+/// 
+/// Prerequisites (NuGet packages):
+///   AWSSDK.S3
+///   AWSSDK.Lambda
+///   AWSSDK.IdentityManagement
+/// </summary>
+class Program
+{
+    // ── Configuration ────────────────────────────────────────────────────────
+    private const string Region         = "eu-west-3";                          // Paris
+    private const string BucketName     = "my-paris-bucket-abdelhak" + "20240101";      // Must be globally unique — change this
+    private const string LambdaName     = "s3-upload-notifier";
+    private const string RoleName       = "lambda-s3-notifier-role";
+    private const string LambdaRuntime  = "python3.12";
+    private const string LambdaHandler  = "handler.lambda_handler";
+
+    // ── Lambda source code ───────────────────────────────────────────────────
+    private const string PythonCode = @"
+import json
+
+def lambda_handler(event, context):
+    for record in event.get('Records', []):
+        bucket = record['s3']['bucket']['name']
+        key    = record['s3']['object']['key']
+        region = record['awsRegion']
+
+        bucket_arn = f'arn:aws:s3:::{bucket}'
+        object_arn = f'arn:aws:s3:::{bucket}/{key}'
+
+        print(f'[S3 Upload Event]')
+        print(f'  File name  : {key}')
+        print(f'  Bucket ARN : {bucket_arn}')
+        print(f'  Object ARN : {object_arn}')
+        print(f'  Region     : {region}')
+
+    return {'statusCode': 200, 'body': json.dumps('OK')}
+";
+
+    // ── IAM trust + permissions policies ────────────────────────────────────
+    private const string TrustPolicy = @"{
+  ""Version"": ""2012-10-17"",
+  ""Statement"": [{
+    ""Effect"": ""Allow"",
+    ""Principal"": { ""Service"": ""lambda.amazonaws.com"" },
+    ""Action"": ""sts:AssumeRole""
+  }]
+}";
+
+    private const string LambdaBasicPolicy =
+        "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole";
+
+    // ────────────────────────────────────────────────────────────────────────
+    static async Task Main()
+    {
+        var endpoint = RegionEndpoint.GetBySystemName(Region);
+
+        using var iamClient    = new AmazonIdentityManagementServiceClient();   // IAM is global
+        using var lambdaClient = new AmazonLambdaClient(endpoint);
+        using var s3Client     = new AmazonS3Client(endpoint);
+
+        Console.WriteLine("=== AWS S3 + Lambda Setup — Paris (eu-west-3) ===\n");
+
+        // 1. IAM role ────────────────────────────────────────────────────────
+        string roleArn = await CreateOrGetIamRoleAsync(iamClient);
+        Console.WriteLine($"Role ARN : {roleArn}\n");
+
+        // Lambda needs a few seconds after role creation before it can be attached
+        Console.WriteLine("Waiting 15 s for IAM role to propagate...");
+        await Task.Delay(TimeSpan.FromSeconds(15));
+
+        // 2. Lambda function ─────────────────────────────────────────────────
+        string lambdaArn = await CreateOrUpdateLambdaAsync(lambdaClient, roleArn);
+        Console.WriteLine($"Lambda ARN : {lambdaArn}\n");
+
+        // 3. S3 bucket ───────────────────────────────────────────────────────
+        await CreateBucketAsync(s3Client);
+
+        // 4. Grant S3 permission to invoke Lambda
+        await AddS3InvokePermissionAsync(lambdaClient, lambdaArn);
+
+        // Wait for the permission to propagate before attaching the notification
+        Console.WriteLine("Waiting 10 s for Lambda permission to propagate...");
+        await Task.Delay(TimeSpan.FromSeconds(10));
+
+        // 5. S3 event notification → Lambda
+        await ConfigureS3NotificationAsync(s3Client, lambdaArn);
+        
+        Console.WriteLine("\n✅  Done! Every file uploaded to");
+        Console.WriteLine($"   s3://{BucketName}");
+        Console.WriteLine($"   will trigger Lambda: {LambdaName}");
+    }
+
+    // ── Step 1 : IAM role ────────────────────────────────────────────────────
+    static async Task<string> CreateOrGetIamRoleAsync(AmazonIdentityManagementServiceClient iam)
+    {
+        Console.WriteLine($"[1/4] Creating IAM role '{RoleName}'...");
+        try
+        {
+            var resp = await iam.CreateRoleAsync(new CreateRoleRequest
+            {
+                RoleName                 = RoleName,
+                AssumeRolePolicyDocument = TrustPolicy,
+                Description              = "Allows Lambda to write CloudWatch logs"
+            });
+
+            await iam.AttachRolePolicyAsync(new AttachRolePolicyRequest
+            {
+                RoleName  = RoleName,
+                PolicyArn = LambdaBasicPolicy
+            });
+
+            Console.WriteLine("  Role created.");
+            return resp.Role.Arn;
+        }
+        catch (EntityAlreadyExistsException)
+        {
+            Console.WriteLine("  Role already exists — reusing it.");
+            var resp = await iam.GetRoleAsync(new GetRoleRequest { RoleName = RoleName });
+            return resp.Role.Arn;
+        }
+    }
+
+    // ── Step 2 : Lambda function ─────────────────────────────────────────────
+    static async Task<string> CreateOrUpdateLambdaAsync(AmazonLambdaClient lambda, string roleArn)
+    {
+        Console.WriteLine($"[2/4] Deploying Lambda function '{LambdaName}'...");
+        byte[] zipBytes = BuildZipPackage();
+
+        try
+        {
+            var resp = await lambda.CreateFunctionAsync(new CreateFunctionRequest
+            {
+                FunctionName = LambdaName,
+                Runtime      = LambdaRuntime,
+                Role         = roleArn,
+                Handler      = LambdaHandler,
+                Code         = new FunctionCode { ZipFile = new MemoryStream(zipBytes) },
+                Description  = "Logs file name and ARN on S3 upload",
+                Timeout      = 30
+            });
+
+            Console.WriteLine("  Lambda created.");
+            return resp.FunctionArn;
+        }
+        catch (ResourceConflictException)
+        {
+            Console.WriteLine("  Lambda already exists — updating code.");
+            var resp = await lambda.UpdateFunctionCodeAsync(new UpdateFunctionCodeRequest
+            {
+                FunctionName = LambdaName,
+                ZipFile      = new MemoryStream(zipBytes)
+            });
+            return resp.FunctionArn;
+        }
+    }
+
+    // ── Step 3 : S3 bucket ───────────────────────────────────────────────────
+    static async Task CreateBucketAsync(AmazonS3Client s3)
+    {
+        Console.WriteLine($"[3/4] Creating S3 bucket '{BucketName}' in {Region}...");
+        try
+        {
+            await s3.PutBucketAsync(new PutBucketRequest
+            {
+                BucketName            = BucketName,
+                BucketRegionName      = Region,
+                UseClientRegion       = true
+            });
+            Console.WriteLine("  Bucket created.");
+        }
+        catch (AmazonS3Exception ex) when (ex.ErrorCode is "BucketAlreadyOwnedByYou" or "BucketAlreadyExists")
+        {
+            Console.WriteLine("  Bucket already exists — reusing it.");
+        }
+    }
+
+    // ── Step 4 : resource-based policy so S3 can invoke Lambda ───────────────
+    static async Task AddS3InvokePermissionAsync(AmazonLambdaClient lambda, string lambdaArn)
+    {
+        Console.WriteLine("[4/4] Granting S3 permission to invoke Lambda...");
+        try
+        {
+            await lambda.AddPermissionAsync(new AddPermissionRequest
+            {
+                FunctionName  = LambdaName,
+                StatementId   = "S3InvokePermission",
+                Action        = "lambda:InvokeFunction",
+                Principal     = "s3.amazonaws.com",
+                SourceArn     = $"arn:aws:s3:::{BucketName}"
+            });
+            Console.WriteLine("  Permission added.");
+        }
+        catch (ResourceConflictException)
+        {
+            Console.WriteLine("  Permission already exists — skipping.");
+        }
+    }
+
+    // ── Step 5 : S3 notification configuration ───────────────────────────────
+    static async Task ConfigureS3NotificationAsync(AmazonS3Client s3, string lambdaArn)
+    {
+        Console.WriteLine("Configuring S3 → Lambda notification...");
+
+        await s3.PutBucketNotificationAsync(new PutBucketNotificationRequest
+        {
+            BucketName = BucketName,
+            LambdaFunctionConfigurations =
+            [
+                new LambdaFunctionConfiguration
+                {
+                    Id            = "NotifyOnUpload",
+                    FunctionArn   = lambdaArn,
+                    Events = [ Amazon.S3.EventType.ObjectCreatedAll ]   // triggers on any PUT / POST / COPY
+                }
+            ]
+        });
+
+        Console.WriteLine("  Notification configured.");
+    }
+
+    // ── Helpers : build an in-memory ZIP containing handler.py ───────────────
+    static byte[] BuildZipPackage()
+    {
+        using var ms  = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var entry = zip.CreateEntry("handler.py", CompressionLevel.Optimal);
+            using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
+            writer.Write(PythonCode);
+        }
+        return ms.ToArray();
+    }
+}

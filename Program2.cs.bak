@@ -1,0 +1,33 @@
+// Script 2 - Invokes the SumFunction Lambda with two numbers and prints the result.
+// Run Script 1 first to deploy the function before running this.
+// Packages needed: dotnet add package AWSSDK.Lambda
+
+using System.Text.Json;
+using Amazon;
+using Amazon.Lambda;
+using Amazon.Lambda.Model;
+
+var region       = RegionEndpoint.EUWest1;
+var lambdaClient = new AmazonLambdaClient(region);
+
+// ── Change a and b to whatever values you want ──────────────────────────────
+int a = 12;
+int b = 30;
+
+// ── Invoke the Lambda ───────────────────────────────────────────────────────
+var payload  = JsonSerializer.Serialize(new { a, b });
+Console.WriteLine($"Invoking SumFunction with a={a}, b={b}...");
+
+var response = await lambdaClient.InvokeAsync(new InvokeRequest
+{
+    FunctionName   = "SumFunction",
+    InvocationType = InvocationType.RequestResponse,
+    Payload        = payload
+});
+
+// ── Print the result ────────────────────────────────────────────────────────
+var responseJson = await new StreamReader(response.Payload).ReadToEndAsync();
+var responseDoc  = JsonDocument.Parse(responseJson);
+var result       = responseDoc.RootElement.GetProperty("result").GetInt32();
+
+Console.WriteLine($"Result: {a} + {b} = {result}");

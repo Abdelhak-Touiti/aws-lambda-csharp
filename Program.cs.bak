@@ -1,0 +1,118 @@
+// Script 1 - Creates an IAM execution role and deploys the SumFunction Lambda.
+// Run this first, then run Script 2 to invoke the function.
+// Packages needed: dotnet add package AWSSDK.Lambda
+//                  dotnet add package AWSSDK.IdentityManagement
+
+using System.IO.Compression;
+using System.Text;
+using Amazon;
+using Amazon.IdentityManagement;
+using Amazon.IdentityManagement.Model;
+using Amazon.Lambda;
+using Amazon.Lambda.Model;
+
+var region      = RegionEndpoint.EUWest1;
+var iamClient   = new AmazonIdentityManagementServiceClient(region);
+var lambdaClient = new AmazonLambdaClient(region);
+var roleName    = "lambda-basic-role";
+var functionName = "SumFunction";
+
+// ── 1. Create IAM role ──────────────────────────────────────────────────────
+var trustPolicy = """
+{
+    "Version": "2012-10-17",
+    "Statement": [{
+        "Effect": "Allow",
+        "Principal": { "Service": "lambda.amazonaws.com" },
+        "Action": "sts:AssumeRole"
+    }]
+}
+""";
+
+string lambdaRoleArn;
+try
+{
+    var roleResponse = await iamClient.CreateRoleAsync(new CreateRoleRequest
+    {
+        RoleName                 = roleName,
+        AssumeRolePolicyDocument = trustPolicy,
+        Description              = "Basic Lambda execution role"
+    });
+    await iamClient.AttachRolePolicyAsync(new AttachRolePolicyRequest
+    {
+        RoleName  = roleName,
+        PolicyArn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+    });
+    lambdaRoleArn = roleResponse.Role.Arn;
+    Console.WriteLine($"IAM role created: {lambdaRoleArn}");
+}
+catch (EntityAlreadyExistsException)
+{
+    var existing  = await iamClient.GetRoleAsync(new GetRoleRequest { RoleName = roleName });
+    lambdaRoleArn = existing.Role.Arn;
+    Console.WriteLine($"IAM role already exists: {lambdaRoleArn}");
+}
+
+// Wait for IAM role to propagate before Lambda can use it
+Console.WriteLine("Waiting for IAM role to propagate...");
+await Task.Delay(10000);
+
+// ── 2. Package Python code into ZIP ────────────────────────────────────────
+var pythonCode = """
+def lambda_handler(event, context):
+    a = event['a']
+    b = event['b']
+    result = a + b
+    print(f"Sum of {a} + {b} = {result}")
+    return { 'statusCode': 200, 'result': result }
+""";
+
+using var zipStream = new MemoryStream();
+using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, leaveOpen: true))
+{
+    var entry = archive.CreateEntry("lambda_function.py");
+    using var entryStream = entry.Open();
+    entryStream.Write(Encoding.UTF8.GetBytes(pythonCode));
+}
+var zipBytes = zipStream.ToArray();
+Console.WriteLine("Python code packaged into ZIP ✅");
+
+// ── 3. Deploy Lambda ────────────────────────────────────────────────────────
+try
+{
+    await lambdaClient.CreateFunctionAsync(new CreateFunctionRequest
+    {
+        FunctionName = functionName,
+        Runtime      = Runtime.Python312,
+        Handler      = "lambda_function.lambda_handler",
+        Role         = lambdaRoleArn,
+        Code         = new FunctionCode { ZipFile = new MemoryStream(zipBytes) },
+        Description  = "Adds two numbers a and b and returns their sum"
+    });
+    Console.WriteLine($"Lambda '{functionName}' deployed ✅");
+}
+catch (ResourceConflictException)
+{
+    Console.WriteLine($"Lambda '{functionName}' already exists, updating code...");
+    await lambdaClient.UpdateFunctionCodeAsync(new UpdateFunctionCodeRequest
+    {
+        FunctionName = functionName,
+        ZipFile      = new MemoryStream(zipBytes)
+    });
+    Console.WriteLine("Lambda code updated ✅");
+}
+
+// ── 4. Wait for Lambda to become active ────────────────────────────────────
+Console.WriteLine("Waiting for Lambda to become active...");
+while (true)
+{
+    var config = await lambdaClient.GetFunctionConfigurationAsync(new GetFunctionConfigurationRequest
+    {
+        FunctionName = functionName
+    });
+    if (config.State == State.Active) break;
+    await Task.Delay(1000);
+}
+
+Console.WriteLine("SumFunction is ready ✅");
+Console.WriteLine("You can now run Script 2 to invoke it.");
